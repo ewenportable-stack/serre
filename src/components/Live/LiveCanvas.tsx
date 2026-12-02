@@ -10,7 +10,7 @@ import { ActuatorDetailModal } from "./ActuatorDetailModal";
 import { getPlantCatalogEntry } from "../../constants/deviceCatalog";
 import { doorPixelPosition } from "../../utils/geometry";
 
-const TICK_INTERVAL_MS = 2500;
+const TICK_INTERVAL_MS = 4000;
 
 export function LiveCanvas() {
   const grid = useEditorStore((s) => s.grid);
@@ -19,8 +19,9 @@ export function LiveCanvas() {
   const plants = useEditorStore((s) => s.plants);
   const pipes = useEditorStore((s) => s.pipes);
   const nodes = useEditorStore((s) => s.nodes);
-  const tick = useLiveStore((s) => s.tick);
-  const tickActuators = useLiveStore((s) => s.tickActuators);
+  const syncSensors = useLiveStore((s) => s.syncSensors);
+  const syncActuators = useLiveStore((s) => s.syncActuators);
+  const connectionError = useLiveStore((s) => s.connectionError);
 
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
 
@@ -38,22 +39,23 @@ export function LiveCanvas() {
     .join(",");
 
   useEffect(() => {
-    const sensorNodes = nodes.filter((n) => n.category === "sensor").map((n) => ({ id: n.id, type: n.type }));
+    const sensorIds = nodes.filter((n) => n.category === "sensor").map((n) => n.id);
     const actuatorIds = nodes.filter((n) => n.category === "actuator").map((n) => n.id);
     const runTick = () => {
-      if (sensorNodes.length > 0) tick(sensorNodes);
-      if (actuatorIds.length > 0) tickActuators(actuatorIds);
+      syncSensors(sensorIds);
+      syncActuators(actuatorIds);
     };
     runTick();
     const interval = setInterval(runTick, TICK_INTERVAL_MS);
     return () => clearInterval(interval);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sensorNodesKey, actuatorIdsKey, tick, tickActuators]);
+  }, [sensorNodesKey, actuatorIdsKey, syncSensors, syncActuators]);
 
   const selectedNode = selectedNodeId ? (nodes.find((n) => n.id === selectedNodeId) ?? null) : null;
 
   return (
     <div className="editor-canvas-wrapper">
+      {connectionError && <div className="connection-banner">⚠️ {connectionError}</div>}
       <Stage width={canvasWidth} height={canvasHeight}>
         <GridLayer grid={grid} doors={doors} />
         <Layer listening={false}>

@@ -13,10 +13,16 @@ interface SensorDetailModalProps {
 
 export function SensorDetailModal({ node, onClose }: SensorDetailModalProps) {
   const history = useLiveStore((s) => s.history[node.id]) ?? [];
+  const loadSensorHistory = useLiveStore((s) => s.loadSensorHistory);
+  const connectionError = useLiveStore((s) => s.connectionError);
   const zones = useEditorStore((s) => s.zones);
   const entry = getDeviceCatalogEntry(node.type);
   const zone = zones.find((z) => z.id === node.zoneId);
   const latest = history[history.length - 1];
+
+  useEffect(() => {
+    loadSensorHistory(node.id, 60);
+  }, [node.id, loadSensorHistory]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -77,9 +83,8 @@ export function SensorDetailModal({ node, onClose }: SensorDetailModalProps) {
             <dd>{node.mqtt.qos}</dd>
           </div>
         </dl>
-        <p className="modal-note">
-          Données simulées à des fins de démonstration — le backend MQTT/InfluxDB n'est pas encore branché.
-        </p>
+        {connectionError && <p className="modal-error">⚠️ {connectionError}</p>}
+        <p className="modal-note">Historique des 60 dernières minutes, lu depuis InfluxDB via le backend.</p>
       </div>
     </div>
   );

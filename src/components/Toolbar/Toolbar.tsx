@@ -14,6 +14,11 @@ export function Toolbar({ onBackToLive }: ToolbarProps) {
   const setStructureDimensions = useEditorStore((s) => s.setStructureDimensions);
   const exportConfig = useEditorStore((s) => s.exportConfig);
   const loadConfig = useEditorStore((s) => s.loadConfig);
+  const saveToServer = useEditorStore((s) => s.saveToServer);
+  const loadFromServer = useEditorStore((s) => s.loadFromServer);
+  const syncStatus = useEditorStore((s) => s.syncStatus);
+  const syncError = useEditorStore((s) => s.syncError);
+  const lastSyncedAt = useEditorStore((s) => s.lastSyncedAt);
   const zoneCount = useEditorStore((s) => s.zones.length);
   const nodeCount = useEditorStore((s) => s.nodes.length);
   const plantCount = useEditorStore((s) => s.plants.length);
@@ -39,11 +44,28 @@ export function Toolbar({ onBackToLive }: ToolbarProps) {
     }
   };
 
-  const handleSave = () => {
+  const handleExportFile = () => {
     downloadConfig(exportConfig());
   };
 
   const handleImportClick = () => fileInputRef.current?.click();
+
+  const handleLoadFromServer = () => {
+    if (window.confirm("Charger la configuration depuis le serveur ? Les modifications locales non enregistrées seront perdues.")) {
+      loadFromServer();
+    }
+  };
+
+  const syncLabel =
+    syncStatus === "saving"
+      ? "Enregistrement…"
+      : syncStatus === "loading"
+        ? "Chargement…"
+        : syncStatus === "error"
+          ? `Erreur : ${syncError}`
+          : lastSyncedAt
+            ? `Synchronisé à ${new Date(lastSyncedAt).toLocaleTimeString()}`
+            : "Non synchronisé";
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -114,13 +136,28 @@ export function Toolbar({ onBackToLive }: ToolbarProps) {
           Aligner sur la grille
         </label>
 
-        <button type="button" onClick={handleImportClick}>
+        <button type="button" onClick={handleImportClick} title="Importer une configuration depuis un fichier JSON">
           Importer
         </button>
         <input ref={fileInputRef} type="file" accept="application/json" hidden onChange={handleFileChange} />
 
-        <button type="button" className="primary-button" onClick={handleSave}>
-          Sauvegarder
+        <button type="button" onClick={handleExportFile} title="Exporter la configuration vers un fichier JSON">
+          Exporter
+        </button>
+
+        <span className={`sync-status sync-status-${syncStatus}`}>{syncLabel}</span>
+
+        <button type="button" onClick={handleLoadFromServer} disabled={syncStatus === "loading" || syncStatus === "saving"}>
+          ☁️ Charger
+        </button>
+
+        <button
+          type="button"
+          className="primary-button"
+          onClick={() => saveToServer()}
+          disabled={syncStatus === "loading" || syncStatus === "saving"}
+        >
+          ☁️ Enregistrer
         </button>
 
         <button type="button" className="live-view-button" onClick={onBackToLive}>

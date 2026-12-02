@@ -1,6 +1,12 @@
 import { create } from "zustand";
-import type { DeviceType } from "../types/hypervision";
 import { createId } from "../utils/id";
+import {
+  fetchActuatorState,
+  fetchHistory,
+  fetchLatestReading,
+  sendActuatorCommand,
+  type RawReading,
+} from "../api/client";
 
 export interface SensorReading {
   t: number;
@@ -9,29 +15,12 @@ export interface SensorReading {
   value2?: number;
 }
 
-interface SensorRange {
-  min: number;
-  max: number;
-  step: number;
-  start: number;
-}
+/** Nombre de points conservés côté client pour le petit historique affiché sur le plan live. */
+const HISTORY_LENGTH = 60;
 
-const SENSOR_RANGES: Partial<Record<DeviceType, SensorRange>> = {
-  sensor_soil_moisture: { min: 15, max: 85, step: 3, start: 45 },
-  sensor_ds18b20: { min: 8, max: 32, step: 0.6, start: 19 },
-  sensor_light: { min: 0, max: 100, step: 6, start: 55 },
-};
-
-const TEMP_HUMIDITY_RANGES = {
-  temp: { min: 10, max: 34, step: 0.6, start: 21 },
-  humidity: { min: 35, max: 90, step: 3, start: 60 },
-};
-
-const HISTORY_LENGTH = 40;
-
-function nextValue(prev: number, range: SensorRange): number {
-  const next = prev + (Math.random() - 0.5) * 2 * range.step;
-  return Math.min(range.max, Math.max(range.min, next));
+function toReading(raw: RawReading): SensorReading | null {
+  if (raw.t === null || raw.value === null) return null;
+  return { t: new Date(raw.t).getTime(), value: raw.value, value2: raw.value2 ?? undefined };
 }
 
 /** 0 = dimanche ... 6 = samedi, comme Date.getDay(). */
@@ -55,8 +44,14 @@ interface LiveState {
   actuatorSchedules: Record<string, ActuatorSchedule[]>;
   /** Recalculé à chaque tick : une programmation est-elle active à l'instant présent ? */
   actuatorScheduleActive: Record<string, boolean>;
+  /** Dernière commande effectivement envoyée au backend, pour ne republier qu'au changement. */
+  actuatorLastCommanded: Record<string, boolean>;
+  /** État confirmé par le backend (réponse de la dernière commande ou lecture d'état). */
+  actuatorReportedOn: Record<string, boolean>;
 
   history: Record<string, SensorReading[]>;
+  /** Message de la dernière erreur réseau rencontrée (null si le backend répond normalement). */
+  connectionError: string | null;
 
   setActuatorManual: (id: string, on: boolean) => void;
   startActuatorTimer: (id: string, minutes: number) => void;
@@ -66,9 +61,20 @@ interface LiveState {
   updateSchedule: (actuatorId: string, scheduleId: string, patch: Partial<ActuatorSchedule>) => void;
   removeSchedule: (actuatorId: string, scheduleId: string) => void;
 
-  tick: (sensorNodes: { id: string; type: DeviceType }[]) => void;
-  tickActuators: (actuatorIds: string[]) => void;
+  /** Interroge le backend pour la dernière mesure de chaque capteur et l'ajoute à l'historique local. */
+  syncSensors: (sensorNodeIds: string[]) => Promise<void>;
+  /** Charge l'historique complet d'un capteur depuis le backend (InfluxDB), pour le graphique détaillé. */
+  loadSensorHistory: (nodeId: string, minutes?: number) => Promise<void>;
+  /** Recalcule l'état désiré de chaque actionneur et le pousse au backend s'il a changé. */
+  syncActuators: (actuatorIds: string[]) => Promise<void>;
   reset: () => void;
+}
+
+/** État désiré d'un actionneur d'après les contrôles locaux (manuel, minuteur, programmation). */
+function computeDesiredOn(state: LiveState, id: string, now: number): boolean {
+  if (state.actuatorManualOn[id]) return true;
+  if (state.actuatorTimerEndsAt[id] !== undefined && state.actuatorTimerEndsAt[id] > now) return true;
+  return !!state.actuatorScheduleActive[id];
 }
 
 export const useLiveStore = create<LiveState>((set, get) => ({
@@ -76,7 +82,10 @@ export const useLiveStore = create<LiveState>((set, get) => ({
   actuatorTimerEndsAt: {},
   actuatorSchedules: {},
   actuatorScheduleActive: {},
+  actuatorLastCommanded: {},
+  actuatorReportedOn: {},
   history: {},
+  connectionError: null,
 
   setActuatorManual: (id, on) => set((state) => ({ actuatorManualOn: { ...state.actuatorManualOn, [id]: on } })),
 
@@ -116,63 +125,115 @@ export const useLiveStore = create<LiveState>((set, get) => ({
       },
     })),
 
-  tick: (sensorNodes) => {
-    const state = get();
-    const nextHistory: Record<string, SensorReading[]> = { ...state.history };
-    const now = Date.now();
-
-    for (const node of sensorNodes) {
-      const existing = nextHistory[node.id] ?? [];
-      const last = existing[existing.length - 1];
-
-      let reading: SensorReading;
-      if (node.type === "sensor_temp_humidity") {
-        const prevTemp = last?.value ?? TEMP_HUMIDITY_RANGES.temp.start;
-        const prevHumidity = last?.value2 ?? TEMP_HUMIDITY_RANGES.humidity.start;
-        reading = {
-          t: now,
-          value: nextValue(prevTemp, TEMP_HUMIDITY_RANGES.temp),
-          value2: nextValue(prevHumidity, TEMP_HUMIDITY_RANGES.humidity),
-        };
-      } else {
-        const range = SENSOR_RANGES[node.type];
-        if (!range) continue;
-        reading = { t: now, value: nextValue(last?.value ?? range.start, range) };
-      }
-
-      nextHistory[node.id] = [...existing, reading].slice(-HISTORY_LENGTH);
+  syncSensors: async (sensorNodeIds) => {
+    if (sensorNodeIds.length === 0) return;
+    try {
+      const results = await Promise.all(
+        sensorNodeIds.map(async (id) => [id, await fetchLatestReading(id)] as const),
+      );
+      set((state) => {
+        const nextHistory = { ...state.history };
+        for (const [id, raw] of results) {
+          const reading = toReading(raw);
+          if (!reading) continue;
+          const existing = nextHistory[id] ?? [];
+          const last = existing[existing.length - 1];
+          if (last && last.t === reading.t) continue; // Pas de nouvelle mesure depuis le dernier passage.
+          nextHistory[id] = [...existing, reading].slice(-HISTORY_LENGTH);
+        }
+        return { history: nextHistory, connectionError: null };
+      });
+    } catch (err) {
+      set({ connectionError: err instanceof Error ? err.message : "Backend indisponible" });
     }
-
-    set({ history: nextHistory });
   },
 
-  tickActuators: (actuatorIds) => {
-    const state = get();
+  loadSensorHistory: async (nodeId, minutes = 60) => {
+    try {
+      const raw = await fetchHistory(nodeId, minutes);
+      const readings = raw.map(toReading).filter((r): r is SensorReading => r !== null);
+      set((state) => ({ history: { ...state.history, [nodeId]: readings }, connectionError: null }));
+    } catch (err) {
+      set({ connectionError: err instanceof Error ? err.message : "Backend indisponible" });
+    }
+  },
+
+  syncActuators: async (actuatorIds) => {
+    if (actuatorIds.length === 0) return;
     const now = Date.now();
-    const nowDate = new Date(now);
-    const nowMinutes = nowDate.getHours() * 60 + nowDate.getMinutes();
-    const today = nowDate.getDay() as Weekday;
 
-    const timerEndsAt = { ...state.actuatorTimerEndsAt };
-    const scheduleActive: Record<string, boolean> = {};
-    let timersChanged = false;
-
-    for (const id of actuatorIds) {
-      if (timerEndsAt[id] !== undefined && timerEndsAt[id] <= now) {
-        delete timerEndsAt[id];
-        timersChanged = true;
+    set((state) => {
+      const timerEndsAt = { ...state.actuatorTimerEndsAt };
+      let timersChanged = false;
+      for (const id of actuatorIds) {
+        if (timerEndsAt[id] !== undefined && timerEndsAt[id] <= now) {
+          delete timerEndsAt[id];
+          timersChanged = true;
+        }
       }
 
-      const schedules = state.actuatorSchedules[id] ?? [];
-      scheduleActive[id] = schedules.some((s) => {
-        if (!s.enabled || !s.days.includes(today)) return false;
-        const [h, m] = s.startTime.split(":").map(Number);
-        const startMin = h * 60 + m;
-        return nowMinutes >= startMin && nowMinutes < startMin + s.durationMinutes;
-      });
-    }
+      const nowDate = new Date(now);
+      const nowMinutes = nowDate.getHours() * 60 + nowDate.getMinutes();
+      const today = nowDate.getDay() as Weekday;
+      const scheduleActive: Record<string, boolean> = { ...state.actuatorScheduleActive };
+      for (const id of actuatorIds) {
+        const schedules = state.actuatorSchedules[id] ?? [];
+        scheduleActive[id] = schedules.some((s) => {
+          if (!s.enabled || !s.days.includes(today)) return false;
+          const [h, m] = s.startTime.split(":").map(Number);
+          const startMin = h * 60 + m;
+          return nowMinutes >= startMin && nowMinutes < startMin + s.durationMinutes;
+        });
+      }
 
-    set({ actuatorScheduleActive: scheduleActive, ...(timersChanged ? { actuatorTimerEndsAt: timerEndsAt } : {}) });
+      return {
+        actuatorScheduleActive: scheduleActive,
+        ...(timersChanged ? { actuatorTimerEndsAt: timerEndsAt } : {}),
+      };
+    });
+
+    const state = get();
+    try {
+      const results = await Promise.all(
+        actuatorIds.map(async (id) => {
+          const desired = computeDesiredOn(state, id, now);
+          const knownLocally = state.actuatorLastCommanded[id] !== undefined;
+          if (!knownLocally && !desired) {
+            // Premier contact sans intention locale (pas de manuel/minuteur/programmation actif) :
+            // on adopte l'état réel déjà en place côté appareil plutôt que d'envoyer un OFF qui
+            // l'écraserait (ex: une vanne laissée ouverte par une session précédente). On reporte
+            // aussi cet état sur "manuel" pour que le prochain passage ne le réécrase pas aussitôt.
+            const res = await fetchActuatorState(id);
+            return { id, lastCommanded: res.on, reported: res.on, adoptManual: res.on };
+          }
+          // On republie une commande uniquement si l'état désiré a changé depuis la dernière fois.
+          if (state.actuatorLastCommanded[id] !== desired) {
+            const res = await sendActuatorCommand(id, desired);
+            return { id, lastCommanded: desired, reported: res.on, adoptManual: null };
+          }
+          const res = await fetchActuatorState(id);
+          return { id, lastCommanded: desired, reported: res.on, adoptManual: null };
+        }),
+      );
+      set((s) => {
+        const lastCommanded = { ...s.actuatorLastCommanded };
+        const reported = { ...s.actuatorReportedOn };
+        const manualOn = { ...s.actuatorManualOn };
+        for (const r of results) {
+          lastCommanded[r.id] = r.lastCommanded;
+          reported[r.id] = r.reported;
+          if (r.adoptManual !== null) manualOn[r.id] = r.adoptManual;
+        }
+        return {
+          actuatorLastCommanded: lastCommanded,
+          actuatorReportedOn: reported,
+          actuatorManualOn: manualOn,
+          connectionError: null,
+        };
+      });
+    } catch (err) {
+      set({ connectionError: err instanceof Error ? err.message : "Backend indisponible" });
+    }
   },
 
   reset: () =>
@@ -181,15 +242,16 @@ export const useLiveStore = create<LiveState>((set, get) => ({
       actuatorTimerEndsAt: {},
       actuatorSchedules: {},
       actuatorScheduleActive: {},
+      actuatorLastCommanded: {},
+      actuatorReportedOn: {},
       history: {},
+      connectionError: null,
     }),
 }));
 
-/** Un actionneur est actif si activé manuellement, par un minuteur en cours, ou par une programmation active. */
+/** Un actionneur est affiché actif quand le backend confirme cet état (dernière commande ou lecture). */
 export function useIsActuatorOn(id: string): boolean {
-  return useLiveStore(
-    (s) => !!s.actuatorManualOn[id] || s.actuatorTimerEndsAt[id] !== undefined || !!s.actuatorScheduleActive[id],
-  );
+  return useLiveStore((s) => !!s.actuatorReportedOn[id]);
 }
 
 export const WEEKDAY_LABELS: Record<Weekday, string> = {

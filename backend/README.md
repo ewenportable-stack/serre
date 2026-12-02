@@ -101,10 +101,21 @@ pytest -v
 backend) prête pour un serveur domestique / Raspberry Pi. Penser à changer les
 mots de passe/tokens par défaut avant toute exposition au-delà du réseau local.
 
-## Ce qui reste à brancher côté frontend
+## Branchement avec le frontend
 
-Le frontend (`src/`) utilise encore l'export/import JSON manuel et une
-simulation client-side (`src/store/liveStore.ts`) pour les valeurs capteurs et
-l'état des actionneurs. Prochaine étape logique : remplacer ces deux points
-par des appels à cette API (`PUT/GET /api/config` pour la sauvegarde,
-`GET .../latest` et `.../history` + `POST .../command` pour la Vue live).
+Le frontend (`src/`) appelle désormais cette API directement
+(`src/api/client.ts`) :
+
+- L'éditeur charge la configuration au démarrage (`GET /api/config`) et
+  l'enregistre via les boutons "☁️ Charger"/"☁️ Enregistrer" de la barre
+  d'outils (`PUT /api/config`) — l'export/import JSON manuel reste disponible
+  en secours (sauvegarde locale, partage de fichier).
+- La Vue live interroge `GET .../latest` toutes les ~4s pour les capteurs,
+  `GET .../history` à l'ouverture du graphique détaillé, et pilote les
+  actionneurs via `POST .../command` (état affiché = dernière confirmation du
+  backend, pas une simulation).
+
+Configurer l'URL du backend côté frontend via `VITE_API_BASE_URL` (voir
+`.env.example` à la racine du dépôt) si ce n'est pas `http://localhost:8000`.
+Penser à ajouter l'origine du frontend déployé (ex: domaine Vercel) à
+`cors_origins` dans `backend/app/config.py` ou au fichier `.env` du backend.

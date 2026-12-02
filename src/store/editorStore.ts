@@ -23,6 +23,7 @@ import {
   ZONE_DEFAULT_COLORS,
 } from "../constants/deviceCatalog";
 import { createId } from "../utils/id";
+import { fetchConfig, saveConfig as apiSaveConfig } from "../api/client";
 
 const DEFAULT_GRID: GridSettings = {
   cellSize: 40,
@@ -59,6 +60,13 @@ interface EditorState {
   selection: Selection[];
   clipboard: ClipboardItem[];
   groupDragSnapshot: GroupDragSnapshot | null;
+
+  /** État de la synchronisation avec le backend (bouton "Enregistrer"/"Charger" de la barre d'outils). */
+  syncStatus: "idle" | "loading" | "saving" | "error";
+  syncError: string | null;
+  lastSyncedAt: number | null;
+  saveToServer: () => Promise<void>;
+  loadFromServer: () => Promise<void>;
 
   setGreenhouseName: (name: string) => void;
   setGrid: (grid: Partial<GridSettings>) => void;
@@ -188,6 +196,31 @@ export const useEditorStore = create<EditorState>((set, get) => ({
   selection: [],
   clipboard: [],
   groupDragSnapshot: null,
+
+  syncStatus: "idle",
+  syncError: null,
+  lastSyncedAt: null,
+
+  saveToServer: async () => {
+    set({ syncStatus: "saving", syncError: null });
+    try {
+      await apiSaveConfig(get().exportConfig());
+      set({ syncStatus: "idle", lastSyncedAt: Date.now() });
+    } catch (err) {
+      set({ syncStatus: "error", syncError: err instanceof Error ? err.message : "Erreur d'enregistrement" });
+    }
+  },
+
+  loadFromServer: async () => {
+    set({ syncStatus: "loading", syncError: null });
+    try {
+      const config = await fetchConfig();
+      if (config) get().loadConfig(config);
+      set({ syncStatus: "idle", lastSyncedAt: Date.now() });
+    } catch (err) {
+      set({ syncStatus: "error", syncError: err instanceof Error ? err.message : "Erreur de chargement" });
+    }
+  },
 
   setGreenhouseName: (name) => set({ greenhouseName: name }),
   setGrid: (grid) => set((state) => ({ grid: { ...state.grid, ...grid } })),

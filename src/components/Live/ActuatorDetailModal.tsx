@@ -33,6 +33,7 @@ export function ActuatorDetailModal({ node, onClose }: ActuatorDetailModalProps)
   const zone = zones.find((z) => z.id === node.zoneId);
 
   const isOn = useIsActuatorOn(node.id);
+  const connectionError = useLiveStore((s) => s.connectionError);
   const manualOn = useLiveStore((s) => s.actuatorManualOn[node.id] ?? false);
   const timerEndsAt = useLiveStore((s) => s.actuatorTimerEndsAt[node.id]);
   const scheduleActive = useLiveStore((s) => s.actuatorScheduleActive[node.id] ?? false);
@@ -96,6 +97,7 @@ export function ActuatorDetailModal({ node, onClose }: ActuatorDetailModalProps)
           </button>
           <div className="actuator-status-text">
             <strong className={isOn ? "status-on" : "status-off"}>{isOn ? "Actif" : "Inactif"}</strong>
+            <span>État confirmé par le backend</span>
             {reason && <span>{reason}</span>}
           </div>
         </div>
@@ -198,9 +200,9 @@ export function ActuatorDetailModal({ node, onClose }: ActuatorDetailModalProps)
           + Ajouter un créneau
         </button>
 
+        {connectionError && <p className="modal-error">⚠️ {connectionError}</p>}
         <p className="modal-note">
-          Pilotage simulé côté navigateur — le backend MQTT n'est pas encore branché, aucune commande n'est envoyée à un
-          appareil réel.
+          Les commandes sont envoyées au backend (MQTT) ; l'état affiché est celui que le backend confirme.
         </p>
       </div>
     </div>
